@@ -410,6 +410,9 @@ def main():
 
 if __name__ == "__main__":
     if "--self-test" in sys.argv:
-        configure_tesseract()
+        try:
+            configure_tesseract()
+        except Exception:
+            sys.exit(1)
     else:
         main()
