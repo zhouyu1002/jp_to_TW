@@ -17,6 +17,7 @@ import mss
 from PIL import Image, ImageChops, ImageStat, ImageTk, ImageOps
 import pytesseract
 
+VERSION = "2.1"
 SETTINGS = Path(os.environ.get("APPDATA", str(Path.home()))) / "DuelCardReader" / "settings.json"
 JAPANESE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff]")
 
@@ -113,9 +114,17 @@ def read_paragraphs(image):
     if gray.height < 90:
         scale = min(4, max(2, 90 // max(1, gray.height)))
         gray = gray.resize((gray.width * scale, gray.height * scale), Image.Resampling.LANCZOS)
-    data = pytesseract.image_to_data(gray, lang="jpn", config="--psm 6",
-                                    output_type=pytesseract.Output.DICT, timeout=12)
-    return paragraphs_from_data(data)
+    if gray.height >= 90 and max(gray.size) < 1200:
+        gray = gray.resize((gray.width * 2, gray.height * 2), Image.Resampling.LANCZOS)
+    def recognize(mode):
+        return pytesseract.image_to_data(gray, lang="jpn", config=f"--psm {mode}",
+                                         output_type=pytesseract.Output.DICT, timeout=12)
+    data = recognize(6)
+    paragraphs = paragraphs_from_data(data)
+    if not paragraphs:
+        data = recognize(11)
+        paragraphs = paragraphs_from_data(data)
+    return paragraphs
 
 
 def split_text(text, limit=140):
@@ -344,7 +353,7 @@ class GuideOverlay:
 class App:
     def __init__(self, root):
         self.root = root
-        root.title("日文翻譯工具")
+        root.title(f"日文翻譯工具 {VERSION}")
         root.geometry("560x650")
         root.minsize(420, 390)
         self.screen_w = root.winfo_screenwidth()
@@ -395,6 +404,13 @@ class App:
         ttk.Label(alpha, textvariable=self.opacity_label, width=5).pack(side="left")
         ttk.Label(frame, text="拖曳框線移動，拖曳四角調整大小。").pack(anchor="w")
         ttk.Label(frame, textvariable=self.status, wraplength=510).pack(anchor="w", pady=6)
+        test_row = ttk.Frame(frame)
+        test_row.pack(fill="x", pady=(0, 6))
+        self.test_text = tk.StringVar()
+        test_entry = ttk.Entry(test_row, textvariable=self.test_text)
+        test_entry.pack(side="left", fill="x", expand=True)
+        test_entry.bind("<Return>", lambda e: self.manual_translate())
+        ttk.Button(test_row, text="測試輸入翻譯", command=self.manual_translate).pack(side="left", padx=4)
         body = ttk.Frame(frame)
         body.pack(fill="both", expand=True)
         self.output = tk.Text(body, wrap="word", font=("Microsoft JhengHei", 11), padx=8, pady=8)
@@ -451,11 +467,21 @@ class App:
                     self.enabled.clear()
                     self.toggle.configure(text="開始翻譯")
                     self.status.set(value)
+                elif kind == "manual":
+                    source, translated = value
+                    self.display(f"日文原文\n{source}\n\n繁中翻譯\n{translated or '模型未產生翻譯。'}")
+                    self.status.set("手動翻譯完成。")
+                elif kind == "manual_error":
+                    self.status.set(value)
                 elif kind == "results":
                     version, results = value
-                    if self.enabled.is_set() and version == self.version and results != self.results:
-                        self.results = results
-                        self.render_results()
+                    if self.enabled.is_set() and version == self.version:
+                        count = sum(len(items) for items in results.values())
+                        self.status.set(f"已翻譯 {count} 段。" if count else
+                                        "未辨識到日文。請框住清晰的日文文字，並確認遊戲畫面可擷取。")
+                        if results != self.results:
+                            self.results = results
+                            self.render_results()
         except queue.Empty:
             pass
         self.root.after(100, self.poll)
@@ -467,10 +493,30 @@ class App:
             for japanese, chinese in self.results[i]:
                 if self.original.get():
                     lines.append(japanese)
-                lines.append(chinese)
+                lines.append("繁中翻譯")
+                lines.append(chinese or "模型未產生翻譯。")
                 lines.append("")
             blocks.append("\n".join(lines).strip())
         self.display("\n\n".join(blocks) or "目前沒有辨識到日文。")
+
+    def manual_translate(self):
+        source = self.test_text.get().strip()
+        if not source:
+            self.status.set("請先輸入日文，例如 ありがとうございます。")
+            return
+        if not self.engine:
+            self.status.set("翻譯模型尚未就緒。")
+            return
+        self.enabled.clear()
+        self.version += 1
+        self.toggle.configure(text="開始翻譯")
+        self.status.set("正在測試翻譯……")
+        def run():
+            try:
+                self.events.put(("manual", (source, self.engine.translate(source))))
+            except Exception as exc:
+                self.events.put(("manual_error", "翻譯失敗：" + str(exc)))
+        threading.Thread(target=run, daemon=True).start()
 
     def clear_guides(self):
         for guide in self.guides:
@@ -600,8 +646,10 @@ def main():
         try:
             configure_tesseract()
             result = LocalTranslator().translate("ありがとうございます。")
-            if not result or result == "ありがとうございます。":
-                raise RuntimeError("翻譯模型未產生中文")
+            if sys.stdout:
+                print("Translation self-test:", result)
+            if not re.search(r"[\u4e00-\u9fff]{2}", result) or re.search(r"[\u3040-\u30ff]", result):
+                raise RuntimeError("翻譯模型未產生預期的中文：" + result)
         except Exception as exc:
             if sys.stderr:
                 print(str(exc), file=sys.stderr)
