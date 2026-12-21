@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 import ctranslate2
 import sentencepiece
-from transformers import AutoConfig
+from transformers import AutoConfig, MarianTokenizer
 
 path = Path("translation_model")
 original = AutoConfig.from_pretrained("shun89/opus-mt-ja-zh")
@@ -11,10 +11,17 @@ vocab = json.loads((path / "shared_vocabulary.json").read_text(encoding="utf-8")
 start_id = original.decoder_start_token_id
 if start_id is None:
     raise RuntimeError("Missing decoder start token ID")
-if isinstance(vocab, list):
-    start_token = vocab[start_id]
-else:
-    start_token = next(token for token, index in vocab.items() if index == start_id)
+tokenizer = MarianTokenizer.from_pretrained("shun89/opus-mt-ja-zh")
+start_token = tokenizer.convert_ids_to_tokens(start_id)
+if not isinstance(vocab, list):
+    raise RuntimeError("Expected a shared vocabulary list")
+if start_id >= len(vocab):
+    if start_id != len(vocab):
+        raise RuntimeError("Unexpected vocabulary size")
+    vocab.append(start_token)
+    (path / "shared_vocabulary.json").write_text(json.dumps(vocab, ensure_ascii=False), encoding="utf-8")
+elif vocab[start_id] != start_token:
+    raise RuntimeError("Decoder token index mismatch")
 config_path = path / "config.json"
 config = json.loads(config_path.read_text(encoding="utf-8"))
 print("Decoder start:", ascii(config.get("decoder_start_token")), "->", ascii(start_token))
