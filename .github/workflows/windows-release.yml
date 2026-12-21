@@ -43,6 +43,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Model conversion failed' }
           Invoke-WebRequest -Uri 'https://huggingface.co/shun89/opus-mt-ja-zh/resolve/main/source.spm' -OutFile 'translation_model/source.spm'
           Invoke-WebRequest -Uri 'https://huggingface.co/shun89/opus-mt-ja-zh/resolve/main/target.spm' -OutFile 'translation_model/target.spm'
+      - name: Diagnose model tokenization
+        shell: pwsh
+        run: .\.build-env\Scripts\python.exe scripts/check_model.py
       - name: Prepare bundled OCR
         shell: pwsh
         run: |
