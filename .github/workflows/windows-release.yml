@@ -57,7 +57,10 @@ jobs:
           Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main/jpn.traineddata' -OutFile "$target/tessdata/jpn.traineddata"
           Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main/LICENSE' -OutFile "$target/LICENSE-tessdata.txt"
       - name: Test local translation
-        run: python app.py --self-test
+        shell: pwsh
+        run: |
+          $env:TESSDATA_PREFIX = (Resolve-Path 'vendor/tesseract/tessdata').Path
+          python app.py --self-test
       - name: Build standalone executable
         run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name DuelCardReader --collect-all opencc --collect-binaries onnxruntime --collect-data onnxruntime --add-data "vendor/tesseract;tesseract" --add-data "translation_model;translation_model" app.py
       - name: Verify bundled translation and OCR
