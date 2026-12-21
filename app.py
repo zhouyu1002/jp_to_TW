@@ -5,6 +5,7 @@ import os
 import queue
 import re
 import shutil
+import sys
 import threading
 import time
 import unicodedata
@@ -85,7 +86,12 @@ def capture_region(capture, region):
 
 
 def configure_tesseract():
-    path = shutil.which("tesseract")
+    bundle = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "tesseract"
+    bundled_exe = bundle / "tesseract.exe"
+    if bundled_exe.is_file():
+        pytesseract.pytesseract.tesseract_cmd = str(bundled_exe)
+        os.environ["TESSDATA_PREFIX"] = str(bundle / "tessdata")
+    path = str(bundled_exe) if bundled_exe.is_file() else shutil.which("tesseract")
     if not path:
         for root in (os.environ.get("ProgramFiles", r"C:\Program Files"),
                      os.environ.get("LOCALAPPDATA", "")):
@@ -403,4 +409,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if "--self-test" in sys.argv:
+        configure_tesseract()
+    else:
+        main()
