@@ -2,6 +2,11 @@ name: Build Windows download
 
 on:
   workflow_dispatch:
+  push:
+    paths:
+      - 'app.py'
+      - 'requirements.txt'
+      - '.github/workflows/windows-release.yml'
 
 permissions:
   contents: write
@@ -9,18 +14,35 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
+    env:
+      HF_HUB_DISABLE_XET: '1'
+      HF_HUB_DISABLE_PROGRESS_BARS: '1'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
           architecture: 'x64'
-      - name: Install Python dependencies
+      - name: Install runtime dependencies
         run: |
           python -m pip install -r requirements.txt
           python -m pip install "pyinstaller>=6,<7"
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
+      - name: Prepare translation model
+        shell: pwsh
+        run: |
+          python -m venv .build-env
+          if ($LASTEXITCODE -ne 0) { throw 'Build environment failed' }
+          $python = '.\.build-env\Scripts\python.exe'
+          & $python -m pip install 'torch==2.5.1' --index-url 'https://download.pytorch.org/whl/cpu'
+          if ($LASTEXITCODE -ne 0) { throw 'Torch installation failed' }
+          & $python -m pip install 'transformers==4.46.3' 'ctranslate2==4.5.0' 'sentencepiece>=0.2,<0.3' sacremoses
+          if ($LASTEXITCODE -ne 0) { throw 'Converter installation failed' }
+          & '.\.build-env\Scripts\ct2-transformers-converter.exe' --model shun89/opus-mt-ja-zh --output_dir translation_model --quantization int8
+          if ($LASTEXITCODE -ne 0) { throw 'Model conversion failed' }
+          Invoke-WebRequest -Uri 'https://huggingface.co/shun89/opus-mt-ja-zh/resolve/main/source.spm' -OutFile 'translation_model/source.spm'
+          Invoke-WebRequest -Uri 'https://huggingface.co/shun89/opus-mt-ja-zh/resolve/main/target.spm' -OutFile 'translation_model/target.spm'
       - name: Prepare bundled OCR
         shell: pwsh
         run: |
@@ -36,26 +58,26 @@ jobs:
           Get-ChildItem $source -Filter '*license*' -File | Copy-Item -Destination $target
           Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main/jpn.traineddata' -OutFile "$target/tessdata/jpn.traineddata"
           Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main/LICENSE' -OutFile "$target/LICENSE-tessdata.txt"
-          & "$target/tesseract.exe" --version
-          if ($LASTEXITCODE -ne 0) { throw 'Bundled OCR cannot start' }
+      - name: Test local translation
+        run: python app.py --self-test
       - name: Build standalone executable
-        run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name DuelCardReader --add-data "vendor/tesseract;tesseract" app.py
-      - name: Verify bundled Japanese OCR
+        run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name DuelCardReader --collect-all opencc --collect-all ctranslate2 --add-data "vendor/tesseract;tesseract" --add-data "translation_model;translation_model" app.py
+      - name: Verify bundled translation and OCR
         shell: pwsh
         run: |
           $p = Start-Process -FilePath './dist/DuelCardReader.exe' -ArgumentList '--self-test' -Wait -PassThru
-          if ($p.ExitCode -ne 0) { throw "OCR self-test failed: $($p.ExitCode)" }
+          if ($p.ExitCode -ne 0) { throw "Executable self-test failed: $($p.ExitCode)" }
       - name: Publish Windows release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          $tag = "v1.0.${{ github.run_number }}"
+          $tag = "v2.0.${{ github.run_number }}"
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
             gh release upload $tag './dist/DuelCardReader.exe' --clobber
           } else {
-            gh release create $tag './dist/DuelCardReader.exe' --target $env:GITHUB_SHA --title "DuelCardReader $tag" --notes 'Windows x64 standalone executable with Japanese OCR included.'
+            gh release create $tag './dist/DuelCardReader.exe' --target $env:GITHUB_SHA --title "DuelCardReader $tag" --notes 'Single-window Japanese to Traditional Chinese screen translator for Windows.'
           }
           if ($LASTEXITCODE -ne 0) { throw 'Release publishing failed' }

@@ -1,120 +1,33 @@
-"""Duel Masters screen card reader for Windows."""
+"""Single-window Japanese to Traditional Chinese screen translator."""
 import ctypes
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 import json
 import os
+from pathlib import Path
 import queue
 import re
 import shutil
 import sys
 import threading
-import time
-import unicodedata
-from pathlib import Path
 import tkinter as tk
 from tkinter import messagebox, ttk
 
 import mss
 from PIL import Image, ImageChops, ImageStat, ImageTk, ImageOps
 import pytesseract
-import requests
-from rapidfuzz import fuzz, process
 
-DATA_URL = "https://raw.githubusercontent.com/Ether1013/DuelMastersCardSearchTaiwan/main/Python/carddata.json"
 SETTINGS = Path(os.environ.get("APPDATA", str(Path.home()))) / "DuelCardReader" / "settings.json"
+JAPANESE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff]")
 
 
-def normalize(text):
-    text = unicodedata.normalize("NFKC", str(text)).casefold()
-    return "".join(c for c in text if c.isalnum())
+def resource_path(name):
+    return Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / name
 
 
-def build_index(records):
-    index = {}
-    if not isinstance(records, list):
-        raise ValueError("資料格式錯誤，預期卡牌清單")
-    for card in records:
-        if not isinstance(card, dict) or not isinstance(card.get("name"), str):
-            continue
-        key = normalize(card["name"])
-        if key:
-            index.setdefault(key, []).append(card)
-    if not index:
-        raise ValueError("資料庫沒有可用的卡名")
-    return index
-
-
-def match_name(text, index, threshold=86):
-    key = normalize(text)
-    if len(key) < 2:
-        return None
-    if key in index:
-        return key
-    hits = process.extract(key, list(index), scorer=fuzz.ratio, limit=2)
-    if not hits or hits[0][1] < threshold:
-        return None
-    if len(hits) > 1 and hits[0][1] - hits[1][1] < 5:
-        return None
-    return hits[0][0]
-
-
-def match_ocr(text, index, choices):
-    """Find a card name among multiple lines or surrounding text."""
-    lines = [normalize(line)[:120] for line in text.splitlines()]
-    lines = [line for line in lines if len(line) >= 2]
-    exact = {line for line in lines if line in index}
-    if exact:
-        longest = max(map(len, exact))
-        best = [key for key in exact if len(key) == longest]
-        return best[0] if len(best) == 1 else None
-
-    embedded = set()
-    for line in lines:
-        for start in range(len(line)):
-            for end in range(start+5, min(len(line), start+80)+1):
-                key = line[start:end]
-                if key in index:
-                    embedded.add(key)
-    if embedded:
-        longest = max(map(len, embedded))
-        best = [key for key in embedded if len(key) == longest]
-        return best[0] if len(best) == 1 else None
-
-    scores = {}
-    for line in lines:
-        hits = process.extract(line, choices, scorer=fuzz.ratio, score_cutoff=86, limit=3)
-        for key, score, _ in hits:
-            scores[key] = max(scores.get(key, 0), score)
-    ranked = sorted(scores.items(), key=lambda item: item[1], reverse=True)
-    if not ranked or (len(ranked) > 1 and ranked[0][1] - ranked[1][1] < 5):
-        return None
-    return ranked[0][0]
-
-
-def image_signature(image):
-    return ImageOps.grayscale(image).resize((96, 32), Image.Resampling.BILINEAR)
-
-
-def image_changed(previous, current):
-    diff = ImageChops.difference(previous, current)
-    histogram = diff.histogram()
-    strong = sum(histogram[24:])
-    return ImageStat.Stat(diff).mean[0] > 2.0 or strong > 45
-
-
-def effect_text(card):
-    parts = []
-    data = card.get("wdata") or []
-    if isinstance(data, dict):
-        data = [data]
-    for section in data:
-        if not isinstance(section, dict):
-            continue
-        lines = section.get("sp") or []
-        if isinstance(lines, str):
-            lines = [lines]
-        parts.extend(str(line) for line in lines if line)
-    return "\n".join(parts) or "資料來源未提供效果文字。"
+def capture_region(capture, region):
+    shot = capture.grab(region)
+    return Image.frombytes("RGB", shot.size, shot.rgb)
 
 
 def primary_monitor():
@@ -123,11 +36,6 @@ def primary_monitor():
             if monitor["left"] == 0 and monitor["top"] == 0:
                 return dict(monitor)
     raise RuntimeError("無法取得主螢幕範圍")
-
-
-def capture_region(capture, region):
-    shot = capture.grab(region)
-    return Image.frombytes("RGB", shot.size, shot.rgb)
 
 
 def configure_tesseract():
@@ -152,12 +60,105 @@ def configure_tesseract():
         raise RuntimeError("請安裝 Tesseract 的 jpn 日文語言資料。")
 
 
-def read_name(image):
+def image_signature(image):
+    return ImageOps.grayscale(image).resize((96, 32), Image.Resampling.BILINEAR)
+
+
+def image_changed(previous, current):
+    diff = ImageChops.difference(previous, current)
+    strong = sum(diff.histogram()[24:])
+    return ImageStat.Stat(diff).mean[0] > 2.0 or strong > 45
+
+
+def paragraphs_from_data(data):
+    """Group OCR words into paragraphs using block, paragraph and line positions."""
+    groups = {}
+    for i, raw in enumerate(data.get("text", [])):
+        word = str(raw).strip()
+        if not word:
+            continue
+        try:
+            if float(data["conf"][i]) < 0:
+                continue
+            group = (data["block_num"][i], data["par_num"][i])
+            line = data["line_num"][i]
+            top, height = int(data["top"][i]), int(data["height"][i])
+        except (KeyError, IndexError, TypeError, ValueError):
+            continue
+        lines = groups.setdefault(group, {})
+        entry = lines.setdefault(line, {"words": [], "top": top, "height": height})
+        entry["words"].append(word)
+        entry["top"] = min(entry["top"], top)
+        entry["height"] = max(entry["height"], height)
+    paragraphs = []
+    for lines in groups.values():
+        current = []
+        previous = None
+        for line in lines.values():
+            text = "".join(line["words"]).strip()
+            if previous and line["top"] - (previous["top"] + previous["height"]) > max(8, previous["height"] * 0.8):
+                if current and JAPANESE.search("".join(current)):
+                    paragraphs.append("".join(current))
+                current = []
+            current.append(text)
+            previous = line
+        text = "".join(current).strip()
+        if text and JAPANESE.search(text):
+            paragraphs.append(text)
+    return paragraphs
+
+
+def read_paragraphs(image):
     gray = ImageOps.autocontrast(ImageOps.grayscale(image))
     if gray.height < 90:
         scale = min(4, max(2, 90 // max(1, gray.height)))
         gray = gray.resize((gray.width * scale, gray.height * scale), Image.Resampling.LANCZOS)
-    return pytesseract.image_to_string(gray, lang="jpn", config="--psm 6", timeout=10).strip()
+    data = pytesseract.image_to_data(gray, lang="jpn", config="--psm 6",
+                                    output_type=pytesseract.Output.DICT, timeout=12)
+    return paragraphs_from_data(data)
+
+
+def split_text(text, limit=140):
+    sentences = re.findall(r".*?[。！？!?](?:[」』])?|.+$", text, flags=re.DOTALL)
+    chunks = []
+    current = ""
+    for sentence in sentences:
+        if current and len(current) + len(sentence) > limit:
+            chunks.append(current)
+            current = ""
+        while len(sentence) > limit:
+            chunks.append(sentence[:limit])
+            sentence = sentence[limit:]
+        current += sentence
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+class LocalTranslator:
+    def __init__(self):
+        import ctranslate2
+        import sentencepiece as spm
+        from opencc import OpenCC
+        model = resource_path("translation_model")
+        self.source = spm.SentencePieceProcessor(model_file=str(model / "source.spm"))
+        self.target = spm.SentencePieceProcessor(model_file=str(model / "target.spm"))
+        self.engine = ctranslate2.Translator(str(model), device="cpu", compute_type="int8",
+                                            inter_threads=1, intra_threads=2)
+        self.cc = OpenCC("s2twp")
+
+    @lru_cache(maxsize=1024)
+    def translate(self, text):
+        chunks = split_text(text)
+        if not chunks:
+            return ""
+        tokens = [self.source.encode(chunk, out_type=str) + ["</s>"] for chunk in chunks]
+        results = self.engine.translate_batch(tokens, beam_size=1, max_decoding_length=256)
+        output = []
+        for result in results:
+            pieces = [p for p in result.hypotheses[0] if p not in ("</s>", "<pad>")]
+            output.append(self.target.decode(pieces))
+        return self.cc.convert("".join(output))
 
 
 def load_settings():
@@ -202,7 +203,7 @@ class RegionSelector:
         self.canvas.create_image(0, 0, image=self.photo, anchor="nw")
         bar = ttk.Frame(self.win, padding=8)
         self.canvas.create_window(12, 12, anchor="nw", window=bar)
-        ttk.Label(bar, text="拖曳框選每張卡的日文卡名區域").pack(side="left", padx=6)
+        ttk.Label(bar, text="拖曳框選每張卡的日文文字區域").pack(side="left", padx=6)
         ttk.Button(bar, text="復原上一框", command=self.undo).pack(side="left", padx=4)
         ttk.Button(bar, text="清除全部", command=self.clear).pack(side="left", padx=4)
         ttk.Button(bar, text="完成", command=lambda: self.finish(True)).pack(side="left", padx=4)
@@ -343,8 +344,9 @@ class GuideOverlay:
 class App:
     def __init__(self, root):
         self.root = root
-        root.title("決鬥王卡牌辨識")
-        root.geometry("440x260")
+        root.title("日文翻譯工具")
+        root.geometry("560x650")
+        root.minsize(420, 390)
         self.screen_w = root.winfo_screenwidth()
         self.screen_h = root.winfo_screenheight()
         self.regions = []
@@ -358,57 +360,51 @@ class App:
         self.events = queue.Queue()
         self.enabled = threading.Event()
         self.closed = threading.Event()
-        self.index = None
-        self.choices = ()
+        self.engine = None
         self.results = {}
         self.version = 0
-        self.status = tk.StringVar(value="正在載入卡牌資料……")
-        self.count = tk.StringVar(value=f"已設定 {len(self.regions)} 個辨識區域")
-        frame = ttk.Frame(root, padding=14)
-        frame.pack(fill="both", expand=True)
-        ttk.Label(frame, text="決鬥王卡牌辨識", font=("Microsoft JhengHei", 16, "bold")).pack(anchor="w")
-        ttk.Label(frame, textvariable=self.count).pack(anchor="w", pady=6)
-        row = ttk.Frame(frame)
-        row.pack(fill="x")
-        ttk.Button(row, text="框選區域", command=self.select_regions).pack(side="left", padx=3)
-        self.toggle = ttk.Button(row, text="開始自動辨識", command=self.toggle_scan)
-        self.toggle.pack(side="left", padx=3)
-        ttk.Button(row, text="效果視窗", command=self.show_effects).pack(side="left", padx=3)
-        self.guide_button = ttk.Button(frame, text="隱藏框線", command=self.toggle_guides)
-        self.guide_button.pack(anchor="w", pady=6)
-        ttk.Label(frame, text="拖曳框線移動，拖曳四角調整大小。").pack(anchor="w")
-        ttk.Label(frame, textvariable=self.status, wraplength=400).pack(anchor="w", pady=10)
-        self.effects = tk.Toplevel(root)
-        self.effects.title("卡牌效果")
-        self.effects.geometry("460x540")
-        self.effects.protocol("WM_DELETE_WINDOW", self.effects.withdraw)
-        self.effects.attributes("-topmost", True)
         self.opacity_timer = None
+        self.status = tk.StringVar(value="正在載入本機翻譯模型……")
         self.opacity = tk.DoubleVar(value=load_opacity() * 100)
         self.opacity_label = tk.StringVar(value=f"{self.opacity.get():.0f}%")
-        self.effects.attributes("-alpha", self.opacity.get() / 100)
-        top = ttk.Frame(self.effects, padding=8)
-        top.pack(fill="x")
-        self.query = tk.StringVar()
-        entry = ttk.Entry(top, textvariable=self.query)
-        entry.pack(side="left", fill="x", expand=True)
-        entry.bind("<Return>", lambda e: self.manual_search())
-        ttk.Button(top, text="手動查卡", command=self.manual_search).pack(side="left", padx=4)
-        transparency = ttk.Frame(self.effects, padding=(8, 0, 8, 8))
-        transparency.pack(fill="x")
-        ttk.Label(transparency, text="不透明度").pack(side="left", padx=(0, 6))
-        ttk.Scale(transparency, from_=35, to=100, variable=self.opacity,
-                  command=self.change_opacity).pack(side="left", fill="x", expand=True)
-        ttk.Label(transparency, textvariable=self.opacity_label, width=5).pack(side="left", padx=6)
-        ttk.Button(transparency, text="重設", command=self.reset_opacity).pack(side="left")
-        self.output = tk.Text(self.effects, wrap="word", font=("Microsoft JhengHei", 11))
-        scroll = ttk.Scrollbar(self.effects, command=self.output.yview)
+        self.original = tk.BooleanVar(value=True)
+        self.topmost = tk.BooleanVar(value=True)
+        root.attributes("-topmost", True)
+        root.attributes("-alpha", self.opacity.get()/100)
+        frame = ttk.Frame(root, padding=12)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text="日文 → 繁體中文", font=("Microsoft JhengHei", 16, "bold")).pack(anchor="w")
+        row = ttk.Frame(frame)
+        row.pack(fill="x", pady=8)
+        ttk.Button(row, text="框選區域", command=self.select_regions).pack(side="left", padx=3)
+        self.toggle = ttk.Button(row, text="開始翻譯", command=self.toggle_scan)
+        self.toggle.pack(side="left", padx=3)
+        self.guide_button = ttk.Button(row, text="隱藏框線", command=self.toggle_guides)
+        self.guide_button.pack(side="left", padx=3)
+        options = ttk.Frame(frame)
+        options.pack(fill="x")
+        ttk.Checkbutton(options, text="顯示日文原文", variable=self.original,
+                        command=self.render_results).pack(side="left")
+        ttk.Checkbutton(options, text="視窗置頂", variable=self.topmost,
+                        command=lambda: root.attributes("-topmost", self.topmost.get())).pack(side="left", padx=8)
+        alpha = ttk.Frame(frame)
+        alpha.pack(fill="x", pady=6)
+        ttk.Label(alpha, text="不透明度").pack(side="left")
+        ttk.Scale(alpha, from_=35, to=100, variable=self.opacity,
+                  command=self.change_opacity).pack(side="left", fill="x", expand=True, padx=6)
+        ttk.Label(alpha, textvariable=self.opacity_label, width=5).pack(side="left")
+        ttk.Label(frame, text="拖曳框線移動，拖曳四角調整大小。").pack(anchor="w")
+        ttk.Label(frame, textvariable=self.status, wraplength=510).pack(anchor="w", pady=6)
+        body = ttk.Frame(frame)
+        body.pack(fill="both", expand=True)
+        self.output = tk.Text(body, wrap="word", font=("Microsoft JhengHei", 11), padx=8, pady=8)
+        scroll = ttk.Scrollbar(body, command=self.output.yview)
         self.output.configure(yscrollcommand=scroll.set)
         scroll.pack(side="right", fill="y")
         self.output.pack(fill="both", expand=True)
-        self.display("請先設定辨識區域，或輸入日文卡名查詢。")
+        self.display("框選日文文字後，按「開始翻譯」。")
         root.protocol("WM_DELETE_WINDOW", self.close)
-        threading.Thread(target=self.load_data, daemon=True).start()
+        threading.Thread(target=self.load_model, daemon=True).start()
         threading.Thread(target=self.scan_worker, daemon=True).start()
         root.after(100, self.poll)
         root.after(200, self.refresh_guides)
@@ -419,36 +415,26 @@ class App:
         self.output.insert("1.0", text)
         self.output.configure(state="disabled")
 
-    def reset_opacity(self):
-        self.opacity.set(100)
-        self.change_opacity(100)
-
     def change_opacity(self, value):
         percent = max(35.0, min(100.0, float(value)))
         self.opacity_label.set(f"{percent:.0f}%")
-        self.effects.attributes("-alpha", percent / 100)
+        self.root.attributes("-alpha", percent/100)
         if self.opacity_timer is not None:
             self.root.after_cancel(self.opacity_timer)
-        self.opacity_timer = self.root.after(500, self.persist_opacity)
+        self.opacity_timer = self.root.after(500, self.persist_settings)
 
-    def persist_opacity(self):
+    def persist_settings(self):
         self.opacity_timer = None
         try:
-            save_settings(self.regions, self.opacity.get() / 100)
+            save_settings(self.regions, self.opacity.get()/100)
         except OSError as exc:
             self.status.set("設定無法儲存：" + str(exc))
 
-    def show_effects(self):
-        self.effects.deiconify()
-        self.effects.lift()
-
-    def load_data(self):
+    def load_model(self):
         try:
-            response = requests.get(DATA_URL, timeout=90)
-            response.raise_for_status()
-            self.events.put(("loaded", build_index(response.json())))
+            self.events.put(("loaded", LocalTranslator()))
         except Exception as exc:
-            self.events.put(("error", "卡牌資料載入失敗：" + str(exc)))
+            self.events.put(("error", "翻譯模型載入失敗：" + str(exc)))
 
     def poll(self):
         if self.closed.is_set():
@@ -457,23 +443,34 @@ class App:
             while True:
                 kind, value = self.events.get_nowait()
                 if kind == "loaded":
-                    self.index = value
-                    self.choices = tuple(value)
-                    self.status.set(f"已載入 {len(value)} 個卡名。")
+                    self.engine = value
+                    self.status.set("翻譯模型已就緒。請框選日文文字。")
                 elif kind == "error":
                     self.status.set(value)
-                elif kind == "ocr_error":
+                elif kind == "scan_error":
                     self.enabled.clear()
-                    self.toggle.configure(text="開始自動辨識")
+                    self.toggle.configure(text="開始翻譯")
                     self.status.set(value)
                 elif kind == "results":
-                    version, names = value
-                    if self.enabled.is_set() and version == self.version:
-                        self.results = names
+                    version, results = value
+                    if self.enabled.is_set() and version == self.version and results != self.results:
+                        self.results = results
                         self.render_results()
         except queue.Empty:
             pass
         self.root.after(100, self.poll)
+
+    def render_results(self):
+        blocks = []
+        for i in sorted(self.results):
+            lines = [f"區域 {i+1}"]
+            for japanese, chinese in self.results[i]:
+                if self.original.get():
+                    lines.append(japanese)
+                lines.append(chinese)
+                lines.append("")
+            blocks.append("\n".join(lines).strip())
+        self.display("\n\n".join(blocks) or "目前沒有辨識到日文。")
 
     def clear_guides(self):
         for guide in self.guides:
@@ -491,18 +488,14 @@ class App:
         self.refresh_guides()
 
     def persist_guides(self):
-        try:
-            save_settings(self.regions, self.opacity.get() / 100)
-            self.status.set("辨識框位置與大小已儲存。")
-        except OSError as exc:
-            self.status.set("設定無法儲存：" + str(exc))
+        self.persist_settings()
+        self.status.set("辨識框位置與大小已儲存。")
 
     def select_regions(self):
         self.enabled.clear()
-        self.toggle.configure(text="開始自動辨識")
+        self.toggle.configure(text="開始翻譯")
         self.clear_guides()
         self.root.withdraw()
-        self.effects.withdraw()
         self.root.after(350, self.open_selector)
 
     def open_selector(self):
@@ -512,40 +505,33 @@ class App:
             RegionSelector(self.root, image, self.regions, self.finish_selector)
         except Exception as exc:
             self.root.deiconify()
-            self.effects.deiconify()
             self.refresh_guides()
             messagebox.showerror("框選失敗", str(exc), parent=self.root)
 
     def finish_selector(self, regions):
         self.root.deiconify()
-        self.effects.deiconify()
-        if regions is None:
-            self.refresh_guides()
-            return
-        self.version += 1
-        self.regions = regions
+        if regions is not None:
+            self.version += 1
+            self.regions = regions
+            self.results = {}
+            self.render_results()
+            self.persist_settings()
+            self.status.set("區域已儲存，請開始翻譯。")
         self.refresh_guides()
-        self.results = {}
-        self.count.set(f"已設定 {len(regions)} 個辨識區域")
-        try:
-            save_settings(regions, self.opacity.get() / 100)
-            self.status.set("區域已儲存，請開始辨識。")
-        except OSError as exc:
-            self.status.set("設定無法儲存：" + str(exc))
 
     def toggle_scan(self):
         if self.enabled.is_set():
             self.enabled.clear()
-            self.toggle.configure(text="開始自動辨識")
-            self.status.set("辨識已暫停。")
+            self.toggle.configure(text="開始翻譯")
+            self.status.set("翻譯已暫停。")
             return
-        if not self.index or not self.regions:
-            self.status.set("請等待資料載入並先框選至少一個區域。")
+        if not self.engine or not self.regions:
+            self.status.set("請等待模型載入並先框選至少一個區域。")
             return
         self.version += 1
         self.enabled.set()
-        self.toggle.configure(text="暫停辨識")
-        self.status.set("自動辨識中……")
+        self.toggle.configure(text="暫停翻譯")
+        self.status.set("自動翻譯中……")
 
     def scan_worker(self):
         checked = False
@@ -561,15 +547,13 @@ class App:
                         checked = True
                     version = self.version
                     regions = list(self.regions)
-                    index, choices = self.index, self.choices
                     with mss.mss() as capture:
                         monitor = next((m for m in capture.monitors[1:]
                                         if m["left"] == 0 and m["top"] == 0), None)
                         if monitor is None:
                             raise RuntimeError("無法取得主螢幕範圍")
                         screen = capture_region(capture, monitor)
-                    pending = {}
-                    names = {}
+                    pending, results = {}, {}
                     for i, region in enumerate(regions):
                         x, y, w, h = (region[k] for k in ("left", "top", "width", "height"))
                         geometry = (x, y, w, h)
@@ -577,56 +561,30 @@ class App:
                         signature = image_signature(image)
                         old = cache.get(i)
                         if old and old[0] == geometry and not image_changed(old[1], signature):
-                            if old[2]:
-                                names[i] = old[2]
-                            continue
-                        pending[i] = (geometry, signature, pool.submit(read_name, image))
+                            results[i] = old[2]
+                        else:
+                            pending[i] = (geometry, signature, pool.submit(read_paragraphs, image))
                     for i, (geometry, signature, future) in pending.items():
-                        raw = future.result()
-                        key = match_ocr(raw, index, choices)
-                        cache[i] = (geometry, signature, key)
-                        if key:
-                            names[i] = key
-                    cache = {i: value for i, value in cache.items() if i < len(regions)}
+                        paragraphs = future.result()
+                        translated = [(p, self.engine.translate(p)) for p in paragraphs]
+                        cache[i] = (geometry, signature, translated)
+                        results[i] = translated
+                    cache = {i: v for i, v in cache.items() if i < len(regions)}
                     if self.enabled.is_set() and version == self.version:
-                        self.events.put(("results", (version, names)))
+                        self.events.put(("results", (version, results)))
                     else:
                         cache.clear()
                     self.closed.wait(0.35)
                 except Exception as exc:
                     cache.clear()
                     self.enabled.clear()
-                    self.events.put(("ocr_error", "辨識失敗：" + str(exc)))
+                    self.events.put(("scan_error", "翻譯失敗：" + str(exc)))
                     self.closed.wait(0.2)
-
-    def render_results(self):
-        blocks = []
-        for i in sorted(self.results):
-            cards = self.index.get(self.results[i], [])
-            if cards:
-                card = cards[0]
-                blocks.append(f"區域 {i+1}  {card['name']}\n{effect_text(card)}")
-        self.display("\n\n".join(blocks) if blocks else "目前沒有可靠的卡名比對結果。")
-
-    def manual_search(self):
-        if not self.index:
-            self.display("資料庫尚未載入。")
-            return
-        query = normalize(self.query.get())
-        if not query:
-            return
-        exact = match_name(self.query.get(), self.index)
-        keys = [exact] if exact else [hit[0] for hit in process.extract(query, list(self.index), limit=5)]
-        blocks = []
-        for key in keys:
-            for card in self.index[key][:3]:
-                blocks.append(card["name"] + "\n" + effect_text(card))
-        self.display("\n\n".join(blocks) or "找不到卡牌。")
 
     def close(self):
         if self.opacity_timer is not None:
             self.root.after_cancel(self.opacity_timer)
-            self.persist_opacity()
+            self.persist_settings()
         self.closed.set()
         self.enabled.set()
         self.root.destroy()
@@ -638,16 +596,21 @@ def main():
             ctypes.windll.shcore.SetProcessDpiAwareness(2)
         except (AttributeError, OSError):
             pass
+    if "--self-test" in sys.argv:
+        try:
+            configure_tesseract()
+            result = LocalTranslator().translate("ありがとうございます。")
+            if not result or result == "ありがとうございます。":
+                raise RuntimeError("翻譯模型未產生中文")
+        except Exception as exc:
+            if sys.stderr:
+                print(str(exc), file=sys.stderr)
+            sys.exit(1)
+        return
     root = tk.Tk()
     App(root)
     root.mainloop()
 
 
 if __name__ == "__main__":
-    if "--self-test" in sys.argv:
-        try:
-            configure_tesseract()
-        except Exception:
-            sys.exit(1)
-    else:
-        main()
+    main()
