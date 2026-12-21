@@ -647,7 +647,7 @@ def main():
             configure_tesseract()
             result = LocalTranslator().translate("ありがとうございます。")
             if sys.stdout:
-                print("Translation self-test:", result)
+                print("Translation self-test:", ascii(result))
             if not re.search(r"[\u4e00-\u9fff]{2}", result) or re.search(r"[\u3040-\u30ff]", result):
                 raise RuntimeError("翻譯模型未產生預期的中文：" + result)
         except Exception as exc:
