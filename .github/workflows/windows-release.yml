@@ -2,11 +2,6 @@ name: Build Windows download
 
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - 'app.py'
-      - 'requirements.txt'
-      - '.github/workflows/windows-release.yml'
 
 permissions:
   contents: write
