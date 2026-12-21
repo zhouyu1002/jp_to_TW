@@ -1,20 +1,32 @@
 # 決鬥王卡牌辨識工具
 
-Windows 桌面遊戲的輔助查卡工具。手動框選主螢幕上的日文卡名位置，程式會定期辨識各區域，在獨立視窗顯示比對到的卡牌效果。
+## Windows 快速使用
 
-## 功能
+1. 前往 [最新版本下載](https://github.com/zhouyu1002/jp_to_TW/releases/latest)。
+2. 在 Assets 下載 `DuelCardReader.exe`，雙擊開啟。首次開啟可能需要等待解壓縮。
+3. 開啟遊戲，建議使用主螢幕的視窗模式或無邊框模式。
+4. 在工具按「框選區域」，逐一拖曳框住每張卡的日文卡名，按「完成」。
+5. 將效果視窗移到遊戲旁，按「開始自動辨識」。
 
-- 拖曳新增多個辨識框，可復原上一框或清除全部。
-- 自動辨識及暫停，獨立效果視窗預設置頂，可移動及調整大小。
-- 依日文卡名比對資料，信心不足或候選過於接近時不顯示結果。
-- 支援手動輸入日文卡名查詢。
-- 框選設定儲存在 Windows 的 `%APPDATA%\DuelCardReader\settings.json`。
+執行檔已包含 Python 與日文 OCR 所需元件，使用者無須另外安裝。程式需要網路載入卡牌資料。設定會存到 `%APPDATA%\DuelCardReader\settings.json`。
 
-## 安裝
+## 功能與限制
 
-1. 安裝 Windows 版 Python 3.11 或 3.12，安裝時啟用 Python 加入 PATH。
-2. 安裝 Tesseract OCR，並安裝日文語言資料 `jpn.traineddata`。確認 `tesseract --list-langs` 列出 `jpn`。若未加入 PATH，程式也會尋找常見的 Tesseract-OCR 安裝位置。
-3. 下載本儲存庫，在 PowerShell 開啟專案資料夾，執行
+- 可新增多個辨識框、復原上一框、清除全部並儲存。
+- 可暫停辨識、手動輸入日文卡名查詢。
+- 效果視窗可移動、調整大小並保持置頂。
+- 目前使用主螢幕固定座標。版面或解析度改變時請重新框選。
+- 獨占全螢幕或受保護畫面可能無法擷取。辨識準確率受字體與畫面清晰度影響。
+- 同名卡的不同版本目前採用第一筆。來源部分效果可能含日文或缺少翻譯。特殊延伸欄位尚未展開。
+- 截圖僅供本機 OCR 使用，程式沒有上傳截圖的功能。
+
+## 資料來源
+
+程式執行時讀取 [Ether1013 的卡牌資料](https://github.com/Ether1013/DuelMastersCardSearchTaiwan/blob/main/Python/carddata.json)，來源為 [簡易決鬥王卡牌效果搜尋器](https://duelmasterscardsearchtaiwan.onrender.com/) 的公開資料。資料由原作者及相關權利人管理，使用前請確認適用的授權與條款。
+
+## 從原始碼執行
+
+需要 Windows、Python 3.11、Tesseract OCR 及日文 `jpn` 語言資料。
 
 ```powershell
 py -3.11 -m venv .venv
@@ -22,24 +34,9 @@ py -3.11 -m venv .venv
 .\.venv\Scripts\python.exe app.py
 ```
 
-若使用 Python 3.12，將第一行的 `-3.11` 改為 `-3.12`。
+## 建置與測試
 
-## 使用
-
-1. 將遊戲顯示在主螢幕。視窗模式或無邊框模式通常較適合擷取。
-2. 按「框選區域」。畫面會暫時顯示靜態截圖，逐一拖曳框住每張卡的日文卡名，避免包含插圖或其他文字。按「完成」儲存。
-3. 將效果視窗移到辨識框以外，按「開始自動辨識」。
-4. 遊戲版面或解析度改變時，重新框選。可隨時暫停辨識。
-
-## 資料來源與限制
-
-程式執行時透過網路讀取 [Ether1013 的卡牌資料](https://github.com/Ether1013/DuelMastersCardSearchTaiwan/blob/main/Python/carddata.json)，即 [參考查卡網站](https://duelmasterscardsearchtaiwan.onrender.com/)作者公開的資料。資料由原作者及相關權利人管理，使用前請確認適用的授權與條款。此專案未複製完整資料庫。
-
-效果直接顯示資料中的 `wdata.sp` 文字，可能混有日文或缺少繁中翻譯。相同卡名的多個版本會採用第一筆，尚未依卡號辨別版本。特殊延伸欄位尚未展開。首次啟動需連線載入資料，離線時無法查詢。辨識品質受卡名字體、大小、畫面清晰度及 Tesseract 影響。
-
-目前只支援主螢幕固定位置框選。獨占全螢幕、受保護畫面或部分遊戲的顯示方式可能無法擷取。程式只擷取框選區域供本機 OCR 使用，沒有上傳截圖的功能。
-
-## 測試
+GitHub Actions 的 Windows 建置流程會產生執行檔、測試內含的 OCR，並發佈至 Releases。修改建置流程或手動執行工作流程即可建立新版本。
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest discover -s tests
