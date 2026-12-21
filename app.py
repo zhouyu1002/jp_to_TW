@@ -211,12 +211,104 @@ class RegionSelector:
         self.callback(self.regions if accepted else None)
 
 
+class GuideOverlay:
+    """An interactive border around one capture region."""
+    def __init__(self, owner, index):
+        self.owner = owner
+        self.index = index
+        self.drag_origin = None
+        self.win = tk.Toplevel(owner.root)
+        self.win.overrideredirect(True)
+        self.win.attributes("-topmost", True)
+        self.win.attributes("-transparentcolor", "#ff00ff")
+        self.canvas = tk.Canvas(self.win, bg="#ff00ff", highlightthickness=0)
+        self.canvas.pack(fill="both", expand=True)
+        self.canvas.bind("<ButtonPress-1>", self.press)
+        self.canvas.bind("<B1-Motion>", self.drag)
+        self.canvas.bind("<ButtonRelease-1>", self.release)
+        self.canvas.bind("<Motion>", self.hover)
+        self.draw()
+
+    def draw(self):
+        r = self.owner.regions[self.index]
+        x, y, w, h = (r[k] for k in ("left", "top", "width", "height"))
+        left, top = max(0, x-10), max(0, y-10)
+        right = min(self.owner.screen_w, x+w+10)
+        bottom = min(self.owner.screen_h, y+h+10)
+        self.win.geometry(f"{right-left}x{bottom-top}+{left}+{top}")
+        self.canvas.delete("all")
+        x1 = max(1, x-left-3)
+        y1 = max(1, y-top-3)
+        x2 = min(right-left-2, x+w-left+3)
+        y2 = min(bottom-top-2, y+h-top+3)
+        self.canvas.create_rectangle(x1, y1, x2, y2, outline="#00ef9a", width=3)
+        for cx, cy in ((x1,y1), (x2,y1), (x1,y2), (x2,y2)):
+            self.canvas.create_rectangle(cx-4, cy-4, cx+4, cy+4,
+                                         fill="#00ef9a", outline="#123a30", width=1)
+
+    def corner(self, event):
+        r = self.owner.regions[self.index]
+        x, y, w, h = (r[k] for k in ("left", "top", "width", "height"))
+        horizontal = "l" if abs(event.x_root-x) <= 15 else "r" if abs(event.x_root-x-w) <= 15 else ""
+        vertical = "t" if abs(event.y_root-y) <= 15 else "b" if abs(event.y_root-y-h) <= 15 else ""
+        return vertical + horizontal if horizontal and vertical else "move"
+
+    def hover(self, event):
+        self.canvas.configure(cursor="fleur" if self.corner(event) == "move" else "crosshair")
+
+    def press(self, event):
+        self.drag_origin = (event.x_root, event.y_root, dict(self.owner.regions[self.index]), self.corner(event))
+        self.canvas.grab_set()
+
+    def drag(self, event):
+        if not self.drag_origin:
+            return
+        px, py, r, mode = self.drag_origin
+        dx, dy = event.x_root-px, event.y_root-py
+        x, y, w, h = (r[k] for k in ("left", "top", "width", "height"))
+        if mode == "move":
+            x = max(0, min(self.owner.screen_w-w, x+dx))
+            y = max(0, min(self.owner.screen_h-h, y+dy))
+        else:
+            right, bottom = x+w, y+h
+            if "l" in mode:
+                x = max(0, min(right-8, x+dx))
+            if "r" in mode:
+                right = min(self.owner.screen_w, max(x+8, right+dx))
+            if "t" in mode:
+                y = max(0, min(bottom-8, y+dy))
+            if "b" in mode:
+                bottom = min(self.owner.screen_h, max(y+8, bottom+dy))
+            w, h = right-x, bottom-y
+        self.owner.regions[self.index] = dict(left=x, top=y, width=w, height=h)
+        self.owner.version += 1
+        self.draw()
+
+    def release(self, event):
+        if self.drag_origin:
+            self.drag_origin = None
+            self.canvas.grab_release()
+            self.owner.persist_guides()
+
+    def destroy(self):
+        self.win.destroy()
+
+
 class App:
     def __init__(self, root):
         self.root = root
         root.title("決鬥王卡牌辨識")
         root.geometry("440x260")
-        self.regions = load_settings()
+        self.screen_w = root.winfo_screenwidth()
+        self.screen_h = root.winfo_screenheight()
+        self.regions = []
+        for r in load_settings():
+            x = min(r["left"], max(0, self.screen_w-8))
+            y = min(r["top"], max(0, self.screen_h-8))
+            self.regions.append(dict(left=x, top=y, width=min(r["width"], self.screen_w-x),
+                                     height=min(r["height"], self.screen_h-y)))
+        self.guides = []
+        self.guides_visible = True
         self.events = queue.Queue()
         self.enabled = threading.Event()
         self.closed = threading.Event()
@@ -235,6 +327,9 @@ class App:
         self.toggle = ttk.Button(row, text="開始自動辨識", command=self.toggle_scan)
         self.toggle.pack(side="left", padx=3)
         ttk.Button(row, text="效果視窗", command=self.show_effects).pack(side="left", padx=3)
+        self.guide_button = ttk.Button(frame, text="隱藏框線", command=self.toggle_guides)
+        self.guide_button.pack(anchor="w", pady=6)
+        ttk.Label(frame, text="拖曳框線移動，拖曳四角調整大小。").pack(anchor="w")
         ttk.Label(frame, textvariable=self.status, wraplength=400).pack(anchor="w", pady=10)
         self.effects = tk.Toplevel(root)
         self.effects.title("卡牌效果")
@@ -269,6 +364,7 @@ class App:
         threading.Thread(target=self.load_data, daemon=True).start()
         threading.Thread(target=self.scan_worker, daemon=True).start()
         root.after(100, self.poll)
+        root.after(200, self.refresh_guides)
 
     def display(self, text):
         self.output.configure(state="normal")
@@ -331,9 +427,32 @@ class App:
             pass
         self.root.after(100, self.poll)
 
+    def clear_guides(self):
+        for guide in self.guides:
+            guide.destroy()
+        self.guides = []
+
+    def refresh_guides(self):
+        self.clear_guides()
+        if self.guides_visible:
+            self.guides = [GuideOverlay(self, i) for i in range(len(self.regions))]
+
+    def toggle_guides(self):
+        self.guides_visible = not self.guides_visible
+        self.guide_button.configure(text="隱藏框線" if self.guides_visible else "顯示框線")
+        self.refresh_guides()
+
+    def persist_guides(self):
+        try:
+            save_settings(self.regions, self.opacity.get() / 100)
+            self.status.set("辨識框位置與大小已儲存。")
+        except OSError as exc:
+            self.status.set("設定無法儲存：" + str(exc))
+
     def select_regions(self):
         self.enabled.clear()
         self.toggle.configure(text="開始自動辨識")
+        self.clear_guides()
         self.root.withdraw()
         self.effects.withdraw()
         self.root.after(350, self.open_selector)
@@ -346,15 +465,18 @@ class App:
         except Exception as exc:
             self.root.deiconify()
             self.effects.deiconify()
+            self.refresh_guides()
             messagebox.showerror("框選失敗", str(exc), parent=self.root)
 
     def finish_selector(self, regions):
         self.root.deiconify()
         self.effects.deiconify()
         if regions is None:
+            self.refresh_guides()
             return
         self.version += 1
         self.regions = regions
+        self.refresh_guides()
         self.results = {}
         self.count.set(f"已設定 {len(regions)} 個辨識區域")
         try:
