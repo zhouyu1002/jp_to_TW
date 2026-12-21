@@ -1,26 +1,32 @@
-"""Compare original and converted model output during the build."""
+"""Correct the Marian decoder start token after CTranslate2 conversion."""
 import json
 from pathlib import Path
 import ctranslate2
-from transformers import MarianMTModel, MarianTokenizer
+import sentencepiece
+from transformers import AutoConfig
 
 path = Path("translation_model")
-tokenizer = MarianTokenizer.from_pretrained("shun89/opus-mt-ja-zh")
-original = MarianMTModel.from_pretrained("shun89/opus-mt-ja-zh")
-translator = ctranslate2.Translator(str(path), device="cpu", compute_type="int8")
+original = AutoConfig.from_pretrained("shun89/opus-mt-ja-zh")
 vocab = json.loads((path / "shared_vocabulary.json").read_text(encoding="utf-8"))
-print("CT2 config:", ascii(json.loads((path / "config.json").read_text(encoding="utf-8"))))
-print("HF decoder start:", original.config.decoder_start_token_id,
-      "pad:", original.config.pad_token_id, "eos:", original.config.eos_token_id)
-for text in ["ありがとうございます。", "カードを引きます。", "今日はいい天気です。"]:
-    encoded = tokenizer(text, return_tensors="pt")
-    tokens = tokenizer.convert_ids_to_tokens(encoded["input_ids"][0].tolist())
-    print("Source:", ascii(text), "tokens:", ascii(tokens))
-    print("HF ids:", tokenizer.convert_tokens_to_ids(tokens),
-          "CT2 ids:", [vocab.index(t) if t in vocab else -1 for t in tokens])
-    with __import__("torch").no_grad():
-        generated = original.generate(**encoded, max_new_tokens=48)
-    with tokenizer.as_target_tokenizer():
-        decoded = tokenizer.batch_decode(generated, skip_special_tokens=True)[0]
-    hyp = translator.translate_batch([tokens], beam_size=1)[0].hypotheses[0]
-    print("Original:", ascii(decoded), "CT2:", ascii(hyp))
+start_id = original.decoder_start_token_id
+if start_id is None:
+    raise RuntimeError("Missing decoder start token ID")
+if isinstance(vocab, list):
+    start_token = vocab[start_id]
+else:
+    start_token = next(token for token, index in vocab.items() if index == start_id)
+config_path = path / "config.json"
+config = json.loads(config_path.read_text(encoding="utf-8"))
+print("Decoder start:", ascii(config.get("decoder_start_token")), "->", ascii(start_token))
+config["decoder_start_token"] = start_token
+config_path.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
+
+source = sentencepiece.SentencePieceProcessor(model_file=str(path / "source.spm"))
+target = sentencepiece.SentencePieceProcessor(model_file=str(path / "target.spm"))
+translator = ctranslate2.Translator(str(path), device="cpu", compute_type="int8")
+tokens = source.encode("カードを引きます。", out_type=str) + ["</s>"]
+hyp = translator.translate_batch([tokens], beam_size=1)[0].hypotheses[0]
+result = target.decode([p for p in hyp if p not in ("</s>", "<pad>")])
+print("Translation sample:", ascii(result))
+if not any("\u4e00" <= c <= "\u9fff" for c in result):
+    raise RuntimeError("Converted model did not produce Chinese")
