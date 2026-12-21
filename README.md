@@ -25,4 +25,4 @@ Windows 單視窗日文螢幕翻譯工具。框選畫面文字後，程式會自
 
 ## 開發
 
-原始碼執行需要 Python 3.11、Tesseract 日文語言資料，以及放在 `translation_model` 的 CTranslate2 模型和 SentencePiece 檔案。Windows 建置與模型轉換步驟請見 `.github/workflows/windows-release.yml`。
+原始碼執行需要 Python 3.11、Tesseract 日文語言資料，以及放在 `translation_model` 的 ONNX 模型和 SentencePiece 檔案。Windows 建置與模型轉換步驟請見 `.github/workflows/windows-release.yml`。

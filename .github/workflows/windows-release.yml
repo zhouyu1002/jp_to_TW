@@ -5,7 +5,6 @@ on:
   push:
     paths:
       - 'app.py'
-      - 'scripts/check_model.py'
       - 'requirements.txt'
       - '.github/workflows/windows-release.yml'
 
@@ -30,7 +29,7 @@ jobs:
           python -m pip install "pyinstaller>=6,<7"
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
-      - name: Prepare translation model
+      - name: Export translation model
         shell: pwsh
         run: |
           python -m venv .build-env
@@ -38,15 +37,10 @@ jobs:
           $python = '.\.build-env\Scripts\python.exe'
           & $python -m pip install 'torch==2.5.1' --index-url 'https://download.pytorch.org/whl/cpu'
           if ($LASTEXITCODE -ne 0) { throw 'Torch installation failed' }
-          & $python -m pip install 'transformers==4.46.3' 'ctranslate2==4.5.0' 'sentencepiece>=0.2,<0.3' sacremoses
-          if ($LASTEXITCODE -ne 0) { throw 'Converter installation failed' }
-          & '.\.build-env\Scripts\ct2-transformers-converter.exe' --model shun89/opus-mt-ja-zh --output_dir translation_model --quantization int8
-          if ($LASTEXITCODE -ne 0) { throw 'Model conversion failed' }
-          Invoke-WebRequest -Uri 'https://huggingface.co/shun89/opus-mt-ja-zh/resolve/main/source.spm' -OutFile 'translation_model/source.spm'
-          Invoke-WebRequest -Uri 'https://huggingface.co/shun89/opus-mt-ja-zh/resolve/main/target.spm' -OutFile 'translation_model/target.spm'
-      - name: Diagnose model tokenization
-        shell: pwsh
-        run: .\.build-env\Scripts\python.exe scripts/check_model.py
+          & $python -m pip install 'numpy<2' 'transformers==4.46.3' 'onnx==1.17.0' 'onnxruntime==1.20.1' 'sentencepiece>=0.2,<0.3' sacremoses
+          if ($LASTEXITCODE -ne 0) { throw 'Export dependencies failed' }
+          & $python scripts/check_model.py
+          if ($LASTEXITCODE -ne 0) { throw 'ONNX export failed' }
       - name: Prepare bundled OCR
         shell: pwsh
         run: |
@@ -63,12 +57,9 @@ jobs:
           Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main/jpn.traineddata' -OutFile "$target/tessdata/jpn.traineddata"
           Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main/LICENSE' -OutFile "$target/LICENSE-tessdata.txt"
       - name: Test local translation
-        shell: pwsh
-        run: |
-          $env:TESSDATA_PREFIX = (Resolve-Path 'vendor/tesseract/tessdata').Path
-          python app.py --self-test
+        run: python app.py --self-test
       - name: Build standalone executable
-        run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name DuelCardReader --collect-all opencc --collect-all ctranslate2 --add-data "vendor/tesseract;tesseract" --add-data "translation_model;translation_model" app.py
+        run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name DuelCardReader --collect-all opencc --collect-binaries onnxruntime --collect-data onnxruntime --add-data "vendor/tesseract;tesseract" --add-data "translation_model;translation_model" app.py
       - name: Verify bundled translation and OCR
         shell: pwsh
         run: |

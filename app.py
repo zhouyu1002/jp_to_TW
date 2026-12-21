@@ -17,7 +17,7 @@ import mss
 from PIL import Image, ImageChops, ImageStat, ImageTk, ImageOps
 import pytesseract
 
-VERSION = "2.1"
+VERSION = "2.2"
 SETTINGS = Path(os.environ.get("APPDATA", str(Path.home()))) / "DuelCardReader" / "settings.json"
 JAPANESE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff]")
 
@@ -146,27 +146,48 @@ def split_text(text, limit=140):
 
 class LocalTranslator:
     def __init__(self):
-        import ctranslate2
+        import numpy as np
+        import onnxruntime as ort
         import sentencepiece as spm
         from opencc import OpenCC
         model = resource_path("translation_model")
+        self.np = np
         self.source = spm.SentencePieceProcessor(model_file=str(model / "source.spm"))
         self.target = spm.SentencePieceProcessor(model_file=str(model / "target.spm"))
-        self.engine = ctranslate2.Translator(str(model), device="cpu", compute_type="int8",
-                                            inter_threads=1, intra_threads=2)
+        self.vocab = json.loads((model / "vocab.json").read_text(encoding="utf-8"))
+        self.tokens = {int(v): k for k, v in self.vocab.items()}
+        self.meta = json.loads((model / "tokens.json").read_text(encoding="utf-8"))
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = 2
+        options.inter_op_num_threads = 1
+        self.encoder = ort.InferenceSession(str(model / "encoder.onnx"), sess_options=options,
+                                            providers=["CPUExecutionProvider"])
+        self.decoder = ort.InferenceSession(str(model / "decoder.onnx"), sess_options=options,
+                                            providers=["CPUExecutionProvider"])
         self.cc = OpenCC("s2twp")
 
     @lru_cache(maxsize=1024)
     def translate(self, text):
         chunks = split_text(text)
-        if not chunks:
-            return ""
-        tokens = [self.source.encode(chunk, out_type=str) + ["</s>"] for chunk in chunks]
-        results = self.engine.translate_batch(tokens, beam_size=1, max_decoding_length=256)
         output = []
-        for result in results:
-            pieces = [p for p in result.hypotheses[0] if p not in ("</s>", "<pad>")]
-            output.append(self.target.decode(pieces))
+        for chunk in chunks:
+            pieces = self.source.encode(chunk, out_type=str)
+            ids = [self.vocab.get(p, self.meta["unk"]) for p in pieces] + [self.meta["eos"]]
+            source = self.np.array([ids], dtype=self.np.int64)
+            mask = self.np.ones_like(source)
+            hidden = self.encoder.run(None, {"input_ids": source, "attention_mask": mask})[0]
+            sequence = [self.meta["start"]]
+            for _ in range(min(128, max(24, len(ids) * 3))):
+                decoder_ids = self.np.array([sequence], dtype=self.np.int64)
+                logits = self.decoder.run(None, {"decoder_ids": decoder_ids,
+                    "encoder_hidden": hidden, "attention_mask": mask})[0]
+                next_id = int(self.np.argmax(logits[0]))
+                if next_id == self.meta["eos"]:
+                    break
+                sequence.append(next_id)
+            specials = {self.meta["start"], self.meta["eos"], self.meta["unk"]}
+            result = [self.tokens.get(i, "") for i in sequence[1:] if i not in specials]
+            output.append(self.target.decode(result))
         return self.cc.convert("".join(output))
 
 
@@ -645,7 +666,8 @@ def main():
     if "--self-test" in sys.argv:
         try:
             configure_tesseract()
-            result = LocalTranslator().translate("ありがとうございます。")
+            translator = LocalTranslator()
+            result = translator.translate("ありがとうございます。")
             if sys.stdout:
                 print("Translation self-test:", ascii(result))
             if not re.search(r"[\u4e00-\u9fff]{2}", result) or re.search(r"[\u3040-\u30ff]", result):

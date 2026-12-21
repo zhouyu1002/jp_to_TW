@@ -1,39 +1,73 @@
-"""Correct the Marian decoder start token after CTranslate2 conversion."""
+"""Export the original Marian model to CPU ONNX graphs."""
 import json
 from pathlib import Path
-import ctranslate2
-import sentencepiece
-from transformers import AutoConfig, MarianTokenizer
+import torch
+from transformers import MarianMTModel, MarianTokenizer
 
-path = Path("translation_model")
-original = AutoConfig.from_pretrained("shun89/opus-mt-ja-zh")
-vocab = json.loads((path / "shared_vocabulary.json").read_text(encoding="utf-8"))
-start_id = original.decoder_start_token_id
-if start_id is None:
-    raise RuntimeError("Missing decoder start token ID")
-tokenizer = MarianTokenizer.from_pretrained("shun89/opus-mt-ja-zh")
-start_token = tokenizer.convert_ids_to_tokens(start_id)
-if not isinstance(vocab, list):
-    raise RuntimeError("Expected a shared vocabulary list")
-if start_id >= len(vocab):
-    if start_id != len(vocab):
-        raise RuntimeError("Unexpected vocabulary size")
-    vocab.append(start_token)
-    (path / "shared_vocabulary.json").write_text(json.dumps(vocab, ensure_ascii=False), encoding="utf-8")
-elif vocab[start_id] != start_token:
-    raise RuntimeError("Decoder token index mismatch")
-config_path = path / "config.json"
-config = json.loads(config_path.read_text(encoding="utf-8"))
-print("Decoder start:", ascii(config.get("decoder_start_token")), "->", ascii(start_token))
-config["decoder_start_token"] = start_token
-config_path.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
+MODEL = "shun89/opus-mt-ja-zh"
+OUT = Path("translation_model")
+OUT.mkdir(exist_ok=True)
+torch.set_num_threads(2)
+tokenizer = MarianTokenizer.from_pretrained(MODEL)
+model = MarianMTModel.from_pretrained(MODEL, attn_implementation="eager").eval()
+tokenizer.save_vocabulary(str(OUT))
+(OUT / "vocab.json").write_text(json.dumps(tokenizer.get_vocab(), ensure_ascii=False), encoding="utf-8")
+(OUT / "tokens.json").write_text(json.dumps({
+    "start": model.config.decoder_start_token_id,
+    "eos": model.config.eos_token_id,
+    "unk": tokenizer.unk_token_id,
+}), encoding="utf-8")
 
-source = sentencepiece.SentencePieceProcessor(model_file=str(path / "source.spm"))
-target = sentencepiece.SentencePieceProcessor(model_file=str(path / "target.spm"))
-translator = ctranslate2.Translator(str(path), device="cpu", compute_type="int8")
-tokens = source.encode("カードを引きます。", out_type=str) + ["</s>"]
-hyp = translator.translate_batch([tokens], beam_size=1)[0].hypotheses[0]
-result = target.decode([p for p in hyp if p not in ("</s>", "<pad>")])
-print("Translation sample:", ascii(result))
-if not any("\u4e00" <= c <= "\u9fff" for c in result):
-    raise RuntimeError("Converted model did not produce Chinese")
+
+class Encoder(torch.nn.Module):
+    def __init__(self, encoder):
+        super().__init__()
+        self.encoder = encoder
+
+    def forward(self, input_ids, attention_mask):
+        return self.encoder(input_ids=input_ids, attention_mask=attention_mask,
+                            return_dict=False)[0]
+
+
+class Decoder(torch.nn.Module):
+    def __init__(self, model):
+        super().__init__()
+        self.decoder = model.model.decoder
+        self.projection = model.lm_head
+        self.register_buffer("bias", model.final_logits_bias)
+
+    def forward(self, decoder_ids, encoder_hidden, attention_mask):
+        hidden = self.decoder(input_ids=decoder_ids, encoder_hidden_states=encoder_hidden,
+                              encoder_attention_mask=attention_mask, use_cache=False,
+                              return_dict=False)[0]
+        return self.projection(hidden[:, -1, :]) + self.bias
+
+
+encoded = tokenizer("カードを引きます。", return_tensors="pt")
+source = encoded["input_ids"]
+mask = encoded["attention_mask"]
+decoder_ids = torch.tensor([[model.config.decoder_start_token_id, 10, 20]], dtype=torch.long)
+with torch.no_grad():
+    encoder = Encoder(model.model.encoder).eval()
+    hidden = encoder(source, mask)
+    torch.onnx.export(encoder, (source, mask), str(OUT / "encoder-float.onnx"),
+        input_names=["input_ids", "attention_mask"], output_names=["encoder_hidden"],
+        dynamic_axes={"input_ids": {0: "batch", 1: "source_length"},
+                      "attention_mask": {0: "batch", 1: "source_length"},
+                      "encoder_hidden": {0: "batch", 1: "source_length"}},
+        opset_version=17, do_constant_folding=True)
+    torch.onnx.export(Decoder(model).eval(), (decoder_ids, hidden, mask),
+        str(OUT / "decoder-float.onnx"),
+        input_names=["decoder_ids", "encoder_hidden", "attention_mask"], output_names=["logits"],
+        dynamic_axes={"decoder_ids": {0: "batch", 1: "target_length"},
+                      "encoder_hidden": {0: "batch", 1: "source_length"},
+                      "attention_mask": {0: "batch", 1: "source_length"},
+                      "logits": {0: "batch"}},
+        opset_version=17, do_constant_folding=True)
+
+from onnxruntime.quantization import quantize_dynamic, QuantType
+for name in ("encoder", "decoder"):
+    quantize_dynamic(str(OUT / f"{name}-float.onnx"), str(OUT / f"{name}.onnx"),
+                     weight_type=QuantType.QInt8, op_types_to_quantize=["MatMul", "Gemm"])
+    (OUT / f"{name}-float.onnx").unlink()
+print("ONNX export complete")
