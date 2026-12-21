@@ -127,9 +127,17 @@ def load_settings():
         return []
 
 
-def save_settings(regions):
+def load_opacity():
+    try:
+        value = float(json.loads(SETTINGS.read_text(encoding="utf-8")).get("opacity", 1.0))
+        return value if 0.35 <= value <= 1.0 else 1.0
+    except (OSError, ValueError, TypeError, AttributeError):
+        return 1.0
+
+
+def save_settings(regions, opacity=1.0):
     SETTINGS.parent.mkdir(parents=True, exist_ok=True)
-    SETTINGS.write_text(json.dumps({"regions": regions}, ensure_ascii=False, indent=2), encoding="utf-8")
+    SETTINGS.write_text(json.dumps({"regions": regions, "opacity": opacity}, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 class RegionSelector:
@@ -233,6 +241,10 @@ class App:
         self.effects.geometry("460x540")
         self.effects.protocol("WM_DELETE_WINDOW", self.effects.withdraw)
         self.effects.attributes("-topmost", True)
+        self.opacity_timer = None
+        self.opacity = tk.DoubleVar(value=load_opacity() * 100)
+        self.opacity_label = tk.StringVar(value=f"{self.opacity.get():.0f}%")
+        self.effects.attributes("-alpha", self.opacity.get() / 100)
         top = ttk.Frame(self.effects, padding=8)
         top.pack(fill="x")
         self.query = tk.StringVar()
@@ -240,6 +252,13 @@ class App:
         entry.pack(side="left", fill="x", expand=True)
         entry.bind("<Return>", lambda e: self.manual_search())
         ttk.Button(top, text="手動查卡", command=self.manual_search).pack(side="left", padx=4)
+        transparency = ttk.Frame(self.effects, padding=(8, 0, 8, 8))
+        transparency.pack(fill="x")
+        ttk.Label(transparency, text="不透明度").pack(side="left", padx=(0, 6))
+        ttk.Scale(transparency, from_=35, to=100, variable=self.opacity,
+                  command=self.change_opacity).pack(side="left", fill="x", expand=True)
+        ttk.Label(transparency, textvariable=self.opacity_label, width=5).pack(side="left", padx=6)
+        ttk.Button(transparency, text="重設", command=self.reset_opacity).pack(side="left")
         self.output = tk.Text(self.effects, wrap="word", font=("Microsoft JhengHei", 11))
         scroll = ttk.Scrollbar(self.effects, command=self.output.yview)
         self.output.configure(yscrollcommand=scroll.set)
@@ -256,6 +275,25 @@ class App:
         self.output.delete("1.0", "end")
         self.output.insert("1.0", text)
         self.output.configure(state="disabled")
+
+    def reset_opacity(self):
+        self.opacity.set(100)
+        self.change_opacity(100)
+
+    def change_opacity(self, value):
+        percent = max(35.0, min(100.0, float(value)))
+        self.opacity_label.set(f"{percent:.0f}%")
+        self.effects.attributes("-alpha", percent / 100)
+        if self.opacity_timer is not None:
+            self.root.after_cancel(self.opacity_timer)
+        self.opacity_timer = self.root.after(500, self.persist_opacity)
+
+    def persist_opacity(self):
+        self.opacity_timer = None
+        try:
+            save_settings(self.regions, self.opacity.get() / 100)
+        except OSError as exc:
+            self.status.set("設定無法儲存：" + str(exc))
 
     def show_effects(self):
         self.effects.deiconify()
@@ -320,7 +358,7 @@ class App:
         self.results = {}
         self.count.set(f"已設定 {len(regions)} 個辨識區域")
         try:
-            save_settings(regions)
+            save_settings(regions, self.opacity.get() / 100)
             self.status.set("區域已儲存，請開始辨識。")
         except OSError as exc:
             self.status.set("設定無法儲存：" + str(exc))
@@ -392,6 +430,9 @@ class App:
         self.display("\n\n".join(blocks) or "找不到卡牌。")
 
     def close(self):
+        if self.opacity_timer is not None:
+            self.root.after_cancel(self.opacity_timer)
+            self.persist_opacity()
         self.closed.set()
         self.enabled.set()
         self.root.destroy()
