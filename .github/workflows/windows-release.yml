@@ -5,6 +5,7 @@ on:
   push:
     paths:
       - 'app.py'
+      - 'scripts/check_model.py'
       - 'requirements.txt'
       - '.github/workflows/windows-release.yml'
 
