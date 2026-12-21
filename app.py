@@ -1,5 +1,6 @@
 """Duel Masters screen card reader for Windows."""
 import ctypes
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import queue
@@ -14,7 +15,7 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 
 import mss
-from PIL import Image, ImageGrab, ImageTk, ImageOps
+from PIL import Image, ImageChops, ImageStat, ImageTk, ImageOps
 import pytesseract
 import requests
 from rapidfuzz import fuzz, process
@@ -57,6 +58,50 @@ def match_name(text, index, threshold=86):
     return hits[0][0]
 
 
+def match_ocr(text, index, choices):
+    """Find a card name among multiple lines or surrounding text."""
+    lines = [normalize(line)[:120] for line in text.splitlines()]
+    lines = [line for line in lines if len(line) >= 2]
+    exact = {line for line in lines if line in index}
+    if exact:
+        longest = max(map(len, exact))
+        best = [key for key in exact if len(key) == longest]
+        return best[0] if len(best) == 1 else None
+
+    embedded = set()
+    for line in lines:
+        for start in range(len(line)):
+            for end in range(start+5, min(len(line), start+80)+1):
+                key = line[start:end]
+                if key in index:
+                    embedded.add(key)
+    if embedded:
+        longest = max(map(len, embedded))
+        best = [key for key in embedded if len(key) == longest]
+        return best[0] if len(best) == 1 else None
+
+    scores = {}
+    for line in lines:
+        hits = process.extract(line, choices, scorer=fuzz.ratio, score_cutoff=86, limit=3)
+        for key, score, _ in hits:
+            scores[key] = max(scores.get(key, 0), score)
+    ranked = sorted(scores.items(), key=lambda item: item[1], reverse=True)
+    if not ranked or (len(ranked) > 1 and ranked[0][1] - ranked[1][1] < 5):
+        return None
+    return ranked[0][0]
+
+
+def image_signature(image):
+    return ImageOps.grayscale(image).resize((96, 32), Image.Resampling.BILINEAR)
+
+
+def image_changed(previous, current):
+    diff = ImageChops.difference(previous, current)
+    histogram = diff.histogram()
+    strong = sum(histogram[24:])
+    return ImageStat.Stat(diff).mean[0] > 2.0 or strong > 45
+
+
 def effect_text(card):
     parts = []
     data = card.get("wdata") or []
@@ -86,6 +131,7 @@ def capture_region(capture, region):
 
 
 def configure_tesseract():
+    os.environ.setdefault("OMP_THREAD_LIMIT", "1")
     bundle = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "tesseract"
     bundled_exe = bundle / "tesseract.exe"
     if bundled_exe.is_file():
@@ -111,7 +157,7 @@ def read_name(image):
     if gray.height < 90:
         scale = min(4, max(2, 90 // max(1, gray.height)))
         gray = gray.resize((gray.width * scale, gray.height * scale), Image.Resampling.LANCZOS)
-    return pytesseract.image_to_string(gray, lang="jpn", config="--psm 7", timeout=10).strip()
+    return pytesseract.image_to_string(gray, lang="jpn", config="--psm 6", timeout=10).strip()
 
 
 def load_settings():
@@ -313,6 +359,7 @@ class App:
         self.enabled = threading.Event()
         self.closed = threading.Event()
         self.index = None
+        self.choices = ()
         self.results = {}
         self.version = 0
         self.status = tk.StringVar(value="正在載入卡牌資料……")
@@ -411,6 +458,7 @@ class App:
                 kind, value = self.events.get_nowait()
                 if kind == "loaded":
                     self.index = value
+                    self.choices = tuple(value)
                     self.status.set(f"已載入 {len(value)} 個卡名。")
                 elif kind == "error":
                     self.status.set(value)
@@ -501,31 +549,55 @@ class App:
 
     def scan_worker(self):
         checked = False
-        while not self.closed.is_set():
-            if not self.enabled.wait(0.2):
-                continue
-            try:
-                if not checked:
-                    configure_tesseract()
-                    checked = True
-                version = self.version
-                regions = list(self.regions)
-                names = {}
-                with mss.mss() as capture:
+        cache = {}
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            while not self.closed.is_set():
+                if not self.enabled.wait(0.2):
+                    cache.clear()
+                    continue
+                try:
+                    if not checked:
+                        configure_tesseract()
+                        checked = True
+                    version = self.version
+                    regions = list(self.regions)
+                    index, choices = self.index, self.choices
+                    with mss.mss() as capture:
+                        monitor = next((m for m in capture.monitors[1:]
+                                        if m["left"] == 0 and m["top"] == 0), None)
+                        if monitor is None:
+                            raise RuntimeError("無法取得主螢幕範圍")
+                        screen = capture_region(capture, monitor)
+                    pending = {}
+                    names = {}
                     for i, region in enumerate(regions):
-                        if not self.enabled.is_set() or self.closed.is_set():
-                            break
-                        image = capture_region(capture, region)
-                        raw = read_name(image)
-                        key = match_name(raw, self.index or {})
+                        x, y, w, h = (region[k] for k in ("left", "top", "width", "height"))
+                        geometry = (x, y, w, h)
+                        image = screen.crop((x, y, x+w, y+h))
+                        signature = image_signature(image)
+                        old = cache.get(i)
+                        if old and old[0] == geometry and not image_changed(old[1], signature):
+                            if old[2]:
+                                names[i] = old[2]
+                            continue
+                        pending[i] = (geometry, signature, pool.submit(read_name, image))
+                    for i, (geometry, signature, future) in pending.items():
+                        raw = future.result()
+                        key = match_ocr(raw, index, choices)
+                        cache[i] = (geometry, signature, key)
                         if key:
                             names[i] = key
-                self.events.put(("results", (version, names)))
-                self.closed.wait(0.8)
-            except Exception as exc:
-                self.enabled.clear()
-                self.events.put(("ocr_error", "辨識失敗：" + str(exc)))
-                self.closed.wait(0.2)
+                    cache = {i: value for i, value in cache.items() if i < len(regions)}
+                    if self.enabled.is_set() and version == self.version:
+                        self.events.put(("results", (version, names)))
+                    else:
+                        cache.clear()
+                    self.closed.wait(0.35)
+                except Exception as exc:
+                    cache.clear()
+                    self.enabled.clear()
+                    self.events.put(("ocr_error", "辨識失敗：" + str(exc)))
+                    self.closed.wait(0.2)
 
     def render_results(self):
         blocks = []
